@@ -594,6 +594,11 @@ class SessionMessagesMixin:
         """
         from hermes_state import SessionCompressionInProgressError
         def _do(conn):
+            if watermark is None:
+                row = conn.execute("SELECT model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                from hermes_state_sessions import _parse_model_config
+                if row and _parse_model_config(row["model_config"]).get("acp_execution_binding"):
+                    raise RuntimeError("Shared session compaction requires a start watermark")
             if lock_holder is not None:
                 lock_row = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (session_id,)).fetchone()
                 if lock_row is None or lock_row["holder"] != lock_holder or float(lock_row["expires_at"]) <= time.time():
@@ -1177,6 +1182,13 @@ class SessionMessagesMixin:
         def _do(conn):
             self._check_transcript_write_guards(
                 conn, session_id, None, reject_active_turn_lease=True, reject_active_compression_lock=True)
+            if expected_active_ids is None:
+                from hermes_state_sessions import _parse_model_config
+                session = conn.execute(
+                    "SELECT model_config FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+                if session and _parse_model_config(session["model_config"]).get("acp_execution_binding"):
+                    raise RuntimeError("Rewinding shared history requires an expected active snapshot")
             if expected_active_ids is not None:
                 active_rows = conn.execute(_ACTIVE_IDS_SQL, (session_id,)).fetchall()
                 if [int(r[0]) for r in active_rows] != expected_active_ids:
@@ -1279,8 +1291,18 @@ class SessionMessagesMixin:
         return generation if generation > 0 else None
 
     def clear_messages(self, session_id: str) -> None:
-        """Delete all messages for a session and reset its counters."""
+        """Clear private history; shared history requires a new session instead.
+
+        Like snapshot replacement, clearing cannot establish ownership of messages
+        appended by another surface. Explicit whole-session deletion is separate.
+        """
         def _do(conn):
+            from hermes_state_sessions import _parse_model_config
+            row = conn.execute(
+                "SELECT model_config FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if row and _parse_model_config(row["model_config"]).get("acp_execution_binding"):
+                raise RuntimeError("Cannot clear bound shared session history; start a new session instead")
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute(_RESET_COUNTERS_SQL, (session_id,))
         self._execute_write(_do)

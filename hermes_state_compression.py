@@ -204,6 +204,11 @@ class SessionCompressionMixin:
         _insert_session_row's compression-fork backfill: the child stays on the parent's profile and keeps
         gateway routing/origin columns; no owner on either side -> this store's profile."""
         system_prompt_hash = self._store_system_prompt(conn, system_prompt)
+        from hermes_state_sessions import _parse_model_config
+        parent_config = _parse_model_config(parent["model_config"])
+        if parent_config.get("acp_execution_binding"):
+            model_config = dict(model_config or {})
+            model_config["acp_execution_binding"] = parent_config["acp_execution_binding"]
         conn.execute(
             """INSERT INTO sessions (
                    id, source, model, model_config, system_prompt,
@@ -258,7 +263,7 @@ class SessionCompressionMixin:
             parent = conn.execute(
                 """SELECT ended_at, end_reason, cwd, git_branch, git_repo_root,
                           user_id, session_key, chat_id, chat_type,
-                          thread_id, display_name, origin_json, profile_name
+                          thread_id, display_name, origin_json, profile_name, model_config
                    FROM sessions WHERE id = ?""",
                 (parent_session_id,),
             ).fetchone()

@@ -272,6 +272,18 @@ class SessionSessionsMixin:
         children must NOT inherit them (peer recovery could repoint traffic into a subagent's session)."""
         conn.execute(_INHERIT_PARENT_META_SQL, (session_id,))
         conn.execute(_INHERIT_PARENT_ROUTING_SQL, (session_id,))
+        row = conn.execute(
+            "SELECT p.model_config AS parent_config, c.model_config AS child_config "
+            "FROM sessions c JOIN sessions p ON p.id = c.parent_session_id "
+            "WHERE c.id = ? AND p.end_reason = 'compression'", (session_id,)
+        ).fetchone()
+        if row:
+            binding = _parse_model_config(row["parent_config"]).get("acp_execution_binding")
+            if binding:
+                config = _parse_model_config(row["child_config"])
+                config["acp_execution_binding"] = binding
+                conn.execute("UPDATE sessions SET model_config = ? WHERE id = ?",
+                             (json.dumps(config), session_id))
 
     def _insert_session_row(
         self, session_id: str, source: str, model: str = None, model_config: Dict[str, Any] = None,
