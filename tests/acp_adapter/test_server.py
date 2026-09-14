@@ -590,10 +590,10 @@ class TestSlashCommands:
         mock_save.assert_called_once_with(state.session_id)
 
 
-    def test_unknown_command_returns_none(self, agent, mock_manager):
+    def test_unknown_command_returns_guidance(self, agent, mock_manager):
         state = self._make_state(mock_manager)
         result = agent._handle_slash_command("/nonexistent", state)
-        assert result is None
+        assert "Unknown command" in result
 
 
     def test_slash_handler_cwd_pin_does_not_leak(self, agent, mock_manager, tmp_path):

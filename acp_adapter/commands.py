@@ -50,6 +50,7 @@ class SlashCommandsMixin:
         ),
         "tools": ("List available tools", "List available tools with descriptions", None),
         "context": ("Show conversation context info", "Show conversation message counts by role", None),
+        "status": ("Show session status", "Show model and context status", None),
         "reset": ("Clear conversation history", "Clear conversation history", None),
         "compress": ("Compress conversation context", "Compress conversation context", None),
         "steer": (
@@ -86,14 +87,19 @@ class SlashCommandsMixin:
         self._schedule_soon(lambda: self._send_available_commands_update(session_id))
 
     def _handle_slash_command(self, text: str, state: SessionState) -> str | None:
-        """Dispatch a slash command; ``None`` for unknown ones so they fall through to the LLM."""
+        """Dispatch commands with explicit scope checks; never send typos to inference."""
         parts = text.split(maxsplit=1)
         cmd = parts[0].lstrip("/").lower()
         args = parts[1].strip() if len(parts) > 1 else ""
 
+        informational = cmd in {"help", "tools", "context", "status", "version"} or (cmd == "model" and not args)
+        if state.read_only and not informational and cmd in (set(self._COMMANDS) | {"new", "clear", "rewind", "undo", "compact"}):
+            return "This session is read-only; no changes were made. Bind a workspace and reload to enable changes."
+        if state.source != "acp" and cmd in {"reset", "new", "clear", "rewind", "undo", "compress", "compact", "steer", "queue"}:
+            return f"/{cmd} is not supported for shared sessions in ACP. Use the original surface; no history was changed."
         if cmd not in self._COMMANDS:
-            return None
-        handler = getattr(self, f"_cmd_{cmd}")
+            return f"Unknown command: /{cmd}. Use /help for available commands."
+        handler = getattr(self, f"_cmd_{'context' if cmd == 'status' else cmd}")
 
         # Handlers run outside the per-turn cwd-pinning context. ``/compress``
         # and ``/model`` REBUILD the system prompt, so unpinned they'd bake the Hermes install tree
@@ -116,7 +122,7 @@ class SlashCommandsMixin:
     def _cmd_help(self, args: str, state: SessionState) -> str:
         lines = ["Available commands:", ""]
         lines.extend(f"  /{cmd:10s}  {desc}" for cmd, (desc, _adv, _hint) in self._COMMANDS.items())
-        lines.extend(["", "Unrecognized /commands are sent to the model as normal messages."])
+        lines.extend(["", "Model changes are session-local, not global. Shared sessions protect history-changing commands."])
         return "\n".join(lines)
 
     def _cmd_model(self, args: str, state: SessionState) -> str:

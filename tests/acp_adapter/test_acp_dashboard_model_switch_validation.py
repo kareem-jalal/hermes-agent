@@ -34,7 +34,8 @@ def _acp_agent():
 
 
 def _state():
-    return types.SimpleNamespace(
+    from acp_adapter.session import SessionState
+    return SessionState(
         session_id="s1", cwd=".", model="claude-sonnet-5",
         agent=types.SimpleNamespace(provider="anthropic", base_url="https://api.anthropic.com", api_key="k"))
 

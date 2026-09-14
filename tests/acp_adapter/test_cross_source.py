@@ -92,9 +92,9 @@ async def test_external_load_replays_but_refuses_writing_prompts(store, tmp_path
     updates = [c.kwargs["update"] for c in server._conn.session_update.call_args_list]
     assert [(u.session_update, u.content.text) for u in updates if hasattr(u, "content")] == [
         ("user_message_chunk", "Synthetic question"), ("agent_message_chunk", "Synthetic answer")]
-    monkeypatch.setattr(server, "_handle_slash_command", lambda *a: pytest.fail("read-only slash executed"))
     response = await server.prompt([TextContentBlock(type="text", text="/clear")], "external")
-    assert response.stop_reason == "refusal"
+    assert response.stop_reason == "end_turn"
+    assert "read-only" in str(server._conn.session_update.call_args_list)
 
 @pytest.mark.parametrize("meta, expected", [
     ({"gateway_runtime": {"provider": "nested", "base_url": "https://nested.invalid", "api_mode": "chat_completions"}, "provider": "stale"}, "nested"),

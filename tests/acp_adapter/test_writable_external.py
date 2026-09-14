@@ -74,7 +74,7 @@ async def test_bound_prompt_appends_via_runner_and_refuses_destructive_slash(tmp
     assert response.stop_reason == "end_turn"
     assert [m["content"] for m in db.get_messages_as_conversation("external")] == ["old", "answer", "new", "written"]
     assert db.get_session("external")["source"] == "cli"
-    monkeypatch.setattr(server, "_handle_slash_command", lambda *a: pytest.fail("unsafe external slash"))
     response = await server.prompt([TextContentBlock(type="text", text="/clear")], "external")
-    assert response.stop_reason == "refusal"
+    assert response.stop_reason == "end_turn"
+    assert [m["content"] for m in db.get_messages_as_conversation("external")] == ["old", "answer", "new", "written"]
     db.close()

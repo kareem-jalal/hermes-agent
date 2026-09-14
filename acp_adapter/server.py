@@ -309,6 +309,53 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
     def _switch_model(
         self, state: SessionState, raw_model: str, *, keep_endpoint: bool = False
     ) -> tuple[str | None, str, str]:
+        # Reserve the same local admission flag used by prompts. Do not hold
+        # runtime_lock across provider validation or agent construction.
+        with state.runtime_lock:
+            if state.read_only:
+                raise ValueError("This session is read-only; model was not changed.")
+            if state.is_running:
+                raise ValueError("Session is busy; wait for the active turn before changing models.")
+            state.is_running = True
+            state.model_changing = True
+        file_lock = None
+        db = None
+        holder = None
+        try:
+            if state.source != "acp":
+                from acp_adapter.session import _require_local_writable_backend
+                from agent.session_flock import SessionFlock
+                import uuid
+                _require_local_writable_backend()
+                db = self.session_manager._get_db()
+                if db is None:
+                    raise ValueError("Cannot verify shared session; model was not changed.")
+                file_lock = SessionFlock(db.db_path, db._session_turn_lease_key(state.session_id))
+                if not file_lock.acquire(wait_seconds=0):
+                    raise ValueError("Session is busy on another surface; retry /model when idle.")
+                candidate_holder = "acp-model:" + uuid.uuid4().hex
+                if not db.acquire_session_turn_lease(state.session_id, candidate_holder, wait_seconds=0, ttl_seconds=300):
+                    raise ValueError("Session is busy on another surface; retry /model when idle.")
+                holder = candidate_holder
+                head = db.resolve_resume_session_id(state.session_id) or state.session_id
+                binding = db.get_session_model_config_value(head, "acp_execution_binding")
+                if not binding or binding.get("cwd") != os.path.realpath(state.cwd):
+                    raise ValueError("Workspace binding missing or mismatched; reload the session.")
+            return self._switch_model_idle(state, raw_model, keep_endpoint=keep_endpoint)
+        finally:
+            try:
+                if holder is not None:
+                    db.release_session_turn_lease(state.session_id, holder)
+            finally:
+                if file_lock is not None:
+                    file_lock.release()
+                with state.runtime_lock:
+                    state.is_running = False
+                    state.model_changing = False
+
+    def _switch_model_idle(
+        self, state: SessionState, raw_model: str, *, keep_endpoint: bool = False
+    ) -> tuple[str | None, str, str]:
         """Rebuild the session agent on a new model -> (old provider, new provider, model).
 
         Resolution goes through ``hermes_cli.model_switch.switch_model`` seeded with the live
@@ -333,17 +380,27 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         if not result.success:
             raise ValueError(result.error_message or f"Cannot switch to {raw_model}")
         target_provider, new_model = result.target_provider, result.new_model
-        state.model = new_model
         endpoint: dict[str, Any] = {}
         if keep_endpoint and not (current_provider and target_provider != current_provider):
             endpoint = {
                 "base_url": getattr(state.agent, "base_url", None), "api_mode": getattr(state.agent, "api_mode", None)
             }
-        state.agent = self.session_manager._make_agent(
-            session_id=state.session_id, cwd=state.cwd, model=new_model,
+        shared = state.source != "acp"
+        db = self.session_manager._get_db() if shared else None
+        head = (db.resolve_resume_session_id(state.session_id) or state.session_id) if shared else state.session_id
+        candidate = self.session_manager._make_agent(
+            session_id=head, cwd=state.cwd, model=new_model,
             requested_provider=target_provider, **endpoint,
         )
-        self.session_manager.save_session(state.session_id)
+        if shared:
+            mode = getattr(candidate, "api_mode", None)
+            if mode not in {"chat_completions", "anthropic_messages", "codex_responses", "bedrock_converse", "gemini"}:
+                raise ValueError("Shared sessions require a full-history replay runtime; native continuation is unsupported. Choose an API model or start a new ACP session.")
+            history = db.get_messages_as_conversation(head, include_row_ids=True)
+            state.history = history
+        state.agent, state.model = candidate, new_model
+        if not shared:
+            self.session_manager.save_session(state.session_id)
         return current_provider, target_provider, new_model
 
     @staticmethod
@@ -703,6 +760,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         """Mark the session running; if a turn is active, redirect it (text-only, supported
         runtime) or queue it. Returns the client message when absorbed, else None."""
         with state.runtime_lock:
+            if getattr(state, "model_changing", False):
+                return "A model change is in progress; please resend this prompt when it finishes."
             if not state.is_running:
                 state.is_running = True
                 state.current_prompt_text = user_text or "[Image attachment]"
@@ -789,6 +848,22 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             logger.error("prompt: session %s not found", session_id)
             return PromptResponse(stop_reason="refusal")
 
+        user_text = _extract_text(prompt).strip()
+        user_content = _content_blocks_to_openai_user_content(prompt)
+        text_only_prompt = all(isinstance(block, TextContentBlock) for block in prompt)
+        if state.source == "acp" and not state.read_only:
+            user_text, user_content = self._rewrite_prompt_for_interrupt(state, user_text, user_content, text_only_prompt)
+        # Slash commands are text-only; a prompt with media goes to the agent even if it starts with "/".
+        if text_only_prompt and isinstance(user_content, str) and user_text.startswith("/"):
+            # Off the loop: /model validates through switch_model (network I/O) and /compress
+            # calls the LLM; handlers are sync and hold no loop-bound state.
+            response_text = await asyncio.to_thread(self._handle_slash_command, user_text, state)
+            if response_text is not None:
+                if self._conn:
+                    await self._conn.session_update(session_id, acp.update_agent_message_text(response_text))
+                    await self._send_usage_update(state)
+                return PromptResponse(stop_reason="end_turn")
+
         if state.read_only:
             await self._send(session_id, acp.update_agent_message_text(
                 "This imported session is read-only. Recorded cwd is history, not consent "
@@ -805,27 +880,10 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             except (ValueError, OSError):
                 return PromptResponse(stop_reason="refusal")
 
-        user_text = _extract_text(prompt).strip()
-        user_content = _content_blocks_to_openai_user_content(prompt)
-        text_only_prompt = all(isinstance(block, TextContentBlock) for block in prompt)
         if not user_text and not (isinstance(user_content, list) and user_content):
             return PromptResponse(stop_reason="end_turn")
-
-        user_text, user_content = self._rewrite_prompt_for_interrupt(state, user_text, user_content, text_only_prompt)
-
-        # Slash commands are text-only; a prompt with media goes to the agent even if it starts with "/".
-        if text_only_prompt and isinstance(user_content, str) and user_text.startswith("/"):
-            if state.source != "acp":
-                # History-changing commands run outside the common turn bracket.
-                return PromptResponse(stop_reason="refusal")
-            # Off the loop: /model validates through switch_model (network I/O) and /compress
-            # calls the LLM; handlers are sync and hold no loop-bound state.
-            response_text = await asyncio.to_thread(self._handle_slash_command, user_text, state)
-            if response_text is not None:
-                if self._conn:
-                    await self._conn.session_update(session_id, acp.update_agent_message_text(response_text))
-                    await self._send_usage_update(state)
-                return PromptResponse(stop_reason="end_turn")
+        if state.source != "acp":
+            user_text, user_content = self._rewrite_prompt_for_interrupt(state, user_text, user_content, text_only_prompt)
 
         absorbed = self._claim_turn_or_queue(state, session_id, user_text, user_content, text_only_prompt)
         if absorbed is not None:
