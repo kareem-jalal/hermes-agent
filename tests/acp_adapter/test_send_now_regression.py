@@ -92,3 +92,4 @@ async def test_send_now_cancel_and_following_normal_prompt_recover(overlap):
     assert not state.cancel_event.is_set()
     assert state.queued_prompts == []
     assert state.agent is fake
+    assert 'original synthetic task' in fake.runs[1]

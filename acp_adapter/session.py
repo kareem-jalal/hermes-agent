@@ -517,9 +517,23 @@ class SessionManager:
             "enabled_toolsets": _expand_acp_enabled_toolsets(["hermes-acp"], mcp_server_names=configured_mcp_servers),
             "model": model or default_model,
         }
+        # Persisted custom is a billing class, not a credential route. Resolve
+        # outside the permissive fallback: unknown routes must fail closed.
+        restored_custom = requested_provider == "custom" and bool(base_url)
+        if restored_custom:
+            from hermes_cli.runtime_provider_custom import find_custom_provider_identity
+            identity = find_custom_provider_identity(base_url)
+            if not identity:
+                raise ValueError("Cannot verify historical custom endpoint; select a configured provider")
+            runtime = resolve_runtime_provider(requested=identity)
+            # Names can collide across providers/custom_providers. Verify the
+            # resolver's actual destination before pairing credentials with history.
+            if (runtime.get("base_url") or "").strip().rstrip("/") != base_url.strip().rstrip("/"):
+                raise ValueError("Cannot verify historical custom endpoint; select a configured provider")
         try:
             try:
-                runtime = resolve_runtime_provider(requested=requested_provider or config_provider)
+                if not restored_custom:
+                    runtime = resolve_runtime_provider(requested=requested_provider or config_provider)
             except Exception:
                 if not requested_provider or requested_provider == config_provider:
                     raise
