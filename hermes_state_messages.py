@@ -511,6 +511,13 @@ class SessionMessagesMixin:
         """
         from hermes_state_errors import CompressionSessionClosedError
         def _do(conn):
+            # Cross-surface sessions only admit append/watermark persistence.
+            # An outer gateway/adapter snapshot can be stale even after a turn
+            # finished: merely taking a lock here cannot make it current.
+            row = conn.execute("SELECT model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            meta = json.loads(row["model_config"] or "{}") if row else {}
+            if meta.get("acp_execution_binding"):
+                raise RuntimeError("Shared session snapshot replacement refused; reload and append instead")
             if reject_active_turn_lease:
                 self._check_transcript_write_guards(
                     conn, session_id, None, reject_active_turn_lease=True, reject_active_compression_lock=True)

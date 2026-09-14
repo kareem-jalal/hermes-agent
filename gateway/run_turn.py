@@ -994,7 +994,16 @@ class GatewayTurnMixin:
         # conversation silently vanishes. Persist the child transcript first; only then rebind the live
         # entry.
         if _hyg_rotated:
-            if not await self.async_session_store.rewrite_transcript(_hyg_new_sid, _compressed):
+            # The durable compressor publishes its child atomically, including
+            # concurrent tail rows. Replacing it with the worker's snapshot
+            # would erase that tail. Only legacy non-persisting factories need
+            # the fallback write-before-repoint.
+            from hermes_state import SessionDB
+            _hyg_db = getattr(_hyg_agent, "_session_db", None)
+            _published = isinstance(_hyg_db, SessionDB) and _hyg_db.get_session(_hyg_new_sid) is not None
+            if _published:
+                _compressed = _hyg_db.get_messages_as_conversation(_hyg_new_sid, repair_alternation=True)
+            if not _published and not await self.async_session_store.rewrite_transcript(_hyg_new_sid, _compressed):
                 logger.error(
                     "Session hygiene: failed to persist compressed transcript for rotated session "
                     "%s → %s; keeping the live entry on the original session so the "

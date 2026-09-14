@@ -791,6 +791,12 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
         if state.read_only:
             return PromptResponse(stop_reason="refusal")
+        if state.source != "acp":
+            from acp_adapter.session import _require_local_writable_backend
+            try:
+                _require_local_writable_backend()
+            except (ValueError, OSError):
+                return PromptResponse(stop_reason="refusal")
 
         user_text = _extract_text(prompt).strip()
         user_content = _content_blocks_to_openai_user_content(prompt)

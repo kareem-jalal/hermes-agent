@@ -279,6 +279,10 @@ def admit_durable_turn_lease(
     from hermes_state import SessionDB
     import sys
     if isinstance(db, SessionDB) and sys.platform.startswith("linux"):
+        if db.get_session_model_config_value(session_id, "acp_execution_binding"):
+            mode = getattr(agent, "api_mode", None)
+            if mode and mode not in {"chat_completions", "anthropic_messages", "codex_responses", "bedrock_converse", "gemini"}:
+                raise ValueError("Shared session requires a full-history replay runtime; native continuation is unsupported")
         from agent.session_flock import SessionFlock
         file_lock = SessionFlock(db.db_path, db._session_turn_lease_key(session_id))
         if not file_lock.acquire(wait_seconds=LEASE_WAIT_SECONDS,

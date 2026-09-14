@@ -24,6 +24,14 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+def _require_local_writable_backend() -> None:
+    from hermes_cli.config import load_config
+    config = load_config()
+    backend = os.getenv("TERMINAL_ENV") or (config.get("terminal") or {}).get("backend") or "local"
+    if backend != "local":
+        raise ValueError("Writable cross-source ACP requires a local terminal backend; remote cwd authority is unvalidated")
+
+
 def _translate_acp_cwd(cwd: str) -> str:
     """Translate Windows ACP cwd values (``E:\\Projects``, ``\\\\wsl.localhost\\``) to POSIX form
     when Hermes runs in WSL so agents, tools, and persisted sessions agree; no-op elsewhere."""
@@ -257,6 +265,7 @@ class SessionManager:
     def bind_workspace(self, session_id: str, cwd: str) -> None:
         """Explicit consent for future ACP execution, never historical cwd repair."""
         from agent.session_flock import SessionFlock
+        _require_local_writable_backend()
         cwd = _translate_acp_cwd(cwd)
         if not os.path.isabs(cwd) or not os.path.isdir(cwd):
             raise ValueError("External session cwd must be an absolute existing directory")
@@ -416,6 +425,8 @@ class SessionManager:
         meta = _parse_model_config(row.get("model_config"))
         binding = meta.get("acp_execution_binding", {}).get("cwd")
         writable_external = external and bool(binding)
+        if writable_external:
+            _require_local_writable_backend()
         if writable_external and os.path.realpath(cwd) != binding:
             raise ValueError("Workspace binding mismatch")
         cwd, model = cwd if cwd is not None else meta.get("cwd", "."), row.get("model") or None

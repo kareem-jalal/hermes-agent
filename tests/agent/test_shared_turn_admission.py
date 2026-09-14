@@ -41,3 +41,21 @@ def test_lock_reentrance_and_cancel_are_fail_closed(tmp_path):
     lock.release()
     assert other.acquire()
     other.release()
+
+
+@pytest.mark.parametrize('mode', ['codex_app_server', 'copilot_acp', 'browser'])
+def test_shared_session_refuses_non_replayable_native_runtime(tmp_path, mode, monkeypatch):
+    monkeypatch.setattr(DurableTurnLease, 'build_threads', lambda self: None)
+    db = SessionDB(db_path=tmp_path / 'state.db')
+    db.create_session(session_id='s', source='cli', model_config={
+        'acp_execution_binding': {'cwd': str(tmp_path)}})
+    agent = SimpleNamespace(_session_db=db, session_id='s', api_mode=mode, _emit_status=lambda *a: None)
+    try:
+        with pytest.raises(ValueError, match='replay'):
+            admission = admit_durable_turn_lease(agent, session_id='s', relay_turn_id='native',
+                task_context={'platform': 'cli'}, conversation_history=[])
+            if admission.lease:
+                admission.lease.release()
+    finally:
+        db.close()
+

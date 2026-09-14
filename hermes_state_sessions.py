@@ -609,10 +609,16 @@ class SessionSessionsMixin:
     ) -> None:
         """Update model_config and (COALESCE) optionally model."""
         self.flush_token_counts()  # barrier against queued token deltas — see update_session_model
-        self._write_sql(
-            "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
-            (model_config_json, model, session_id),
-        )
+        def _do(conn):
+            incoming = _parse_model_config(model_config_json)
+            row = conn.execute("SELECT model_config FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            current = _parse_model_config(row[0]) if row else {}
+            if current.get("acp_execution_binding"):
+                incoming["acp_execution_binding"] = current["acp_execution_binding"]
+            conn.execute(
+                "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
+                (json.dumps(incoming), model, session_id))
+        self._execute_write(_do)
 
     def update_system_prompt(self, session_id: str, system_prompt: Optional[str]) -> None:
         """Store the full assembled system prompt snapshot."""
@@ -683,6 +689,8 @@ class SessionSessionsMixin:
             return _MODEL_CONFIG_ROW_MISSING
         config = _parse_model_config(row[0])
         for key, value in patch.items():
+            if key == "acp_execution_binding" and config.get(key):
+                continue  # explicit binding is sticky across stale metadata saves
             if value is None:
                 config.pop(key, None)
             else:
