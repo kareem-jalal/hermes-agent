@@ -277,17 +277,22 @@ class SessionManager:
         if not lock.acquire(wait_seconds=0):
             raise RuntimeError("Session busy; binding was not changed")
         try:
-            row = db.get_session(session_id)
-            if row is None:
-                raise ValueError("Unknown session")
-            meta = _parse_model_config(row.get("model_config"))
-            previous = meta.get("acp_execution_binding", {}).get("cwd")
-            if previous and previous != cwd:
-                raise ValueError("Workspace binding mismatch; refusing silent rebind")
-            meta["acp_execution_binding"] = {"cwd": cwd, "bound_at": time.time()}
-            db.update_session_meta(session_id, json.dumps(meta), row.get("model"))
+            db.bind_acp_execution_lineage(session_id, cwd)
         finally:
             lock.release()
+
+    def _external_history(self, db, session_id, *, writable):
+        """Read a continuation snapshot; keep the public ACP handle unchanged.
+
+        Recheck after loading because atomic publication need not hold a flock.
+        A subsequent publication is an ordinary post-refresh change, not live sync.
+        """
+        for _ in range(100):
+            head = db.get_compression_tip(session_id)
+            history = db.get_messages_as_conversation(head, repair_alternation=True, include_row_ids=writable)
+            if head == db.get_compression_tip(session_id):
+                return head, history
+        raise RuntimeError("Session busy; compression changed during refresh")
 
     def update_cwd(self, session_id: str, cwd: str) -> Optional[SessionState]:
         """Update the working directory for a session and its tool overrides."""
@@ -305,7 +310,9 @@ class SessionManager:
                 raise RuntimeError("Session busy; refresh refused")
             if not state.read_only and os.path.realpath(cwd) != os.path.realpath(state.cwd):
                 raise ValueError("Workspace binding mismatch")
-            state.history = self._get_db().get_messages_as_conversation(session_id, repair_alternation=True, include_row_ids=not state.read_only)
+            db = self._get_db()
+            head, state.history = self._external_history(db, session_id, writable=not state.read_only)
+            state.agent.session_id = head
         state.cwd = cwd
         _register_task_cwd(session_id, cwd)
         self._persist(state)
@@ -433,8 +440,12 @@ class SessionManager:
 
         # repair_alternation: this list becomes the resumed agent's LIVE conversation; a durable
         # ``user;user`` violation in state.db would otherwise re-fire the pre-request repair every request.
+        head = session_id
         try:
-            history = db.get_messages_as_conversation(session_id, repair_alternation=True)
+            if external:
+                head, history = self._external_history(db, session_id, writable=writable_external)
+            else:
+                history = db.get_messages_as_conversation(session_id, repair_alternation=True)
         except Exception:
             logger.warning("Failed to load messages for ACP session %s", session_id, exc_info=True)
             history = []
@@ -443,7 +454,7 @@ class SessionManager:
         runtime = SessionDB.session_gateway_runtime(row)
         try:
             agent = self._make_agent(
-                session_id=session_id, cwd=cwd, model=model, api_mode=runtime.get("api_mode"),
+                session_id=head, cwd=cwd, model=model, api_mode=runtime.get("api_mode"),
                 requested_provider=runtime.get("provider"),
                 base_url=runtime.get("base_url"),
                 **({"read_only": True} if external and not writable_external else {}))
@@ -452,6 +463,8 @@ class SessionManager:
             return None
         state = self._install_state(session_id, agent, cwd, model or getattr(agent, "model", "") or "",
                                     history, persist=False)
+        if external:
+            agent.session_id = head
         state.source = row.get("source") or "acp"
         state.read_only = external and not writable_external
         logger.info("Restored ACP session %s from DB (%d messages)", session_id, len(history))

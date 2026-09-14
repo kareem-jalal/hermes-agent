@@ -649,6 +649,37 @@ class SessionCompressionMixin:
                 (time.time(), cutoff),
         ) or 0
 
+    def bind_acp_execution_lineage(self, session_id: str, cwd: str) -> None:
+        """Bind under the caller's root flock and one SQLite write transaction.
+
+        Publication may also run without flock: the write transaction orders it
+        before binding (included here) or after binding (inherits the binding).
+        Protect all eligible continuations, including stale siblings whose ranking
+        could change later. Explicit forks/delegates remain independent.
+        """
+        def _do(conn):
+            root = self._session_turn_lease_key_on_conn(conn, session_id)
+            pending, seen = [root], set()
+            while pending:
+                sid = pending.pop()
+                if sid in seen:
+                    continue
+                seen.add(sid)
+                row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+                if row is None:
+                    raise ValueError("Unknown session")
+                meta = json.loads(row["model_config"] or "{}")
+                binding = meta.get("acp_execution_binding") or {}
+                if binding.get("cwd") and binding["cwd"] != cwd:
+                    raise ValueError("Workspace binding mismatch; refusing silent rebind")
+                meta["acp_execution_binding"] = binding or {"cwd": cwd, "bound_at": time.time()}
+                conn.execute("UPDATE sessions SET model_config = ? WHERE id = ?", (json.dumps(meta), sid))
+                if row["end_reason"] == "compression":
+                    for child in conn.execute("SELECT * FROM sessions WHERE parent_session_id = ?", (sid,)):
+                        if not self._is_explicit_fork_child_row(dict(child)):
+                            pending.append(child["id"])
+        self._execute_write(_do)
+
     def get_compression_chain(self, session_id: str) -> List[str]:
         """Walk the compression-continuation chain forward: root-first through the tip (``[session_id]``
         when no continuation); ``get_compression_tip`` is the last element. A continuation is a child of

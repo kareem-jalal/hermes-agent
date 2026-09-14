@@ -279,10 +279,6 @@ def admit_durable_turn_lease(
     from hermes_state import SessionDB
     import sys
     if isinstance(db, SessionDB) and sys.platform.startswith("linux"):
-        if db.get_session_model_config_value(session_id, "acp_execution_binding"):
-            mode = getattr(agent, "api_mode", None)
-            if mode and mode not in {"chat_completions", "anthropic_messages", "codex_responses", "bedrock_converse", "gemini"}:
-                raise ValueError("Shared session requires a full-history replay runtime; native continuation is unsupported")
         from agent.session_flock import SessionFlock
         file_lock = SessionFlock(db.db_path, db._session_turn_lease_key(session_id))
         if not file_lock.acquire(wait_seconds=LEASE_WAIT_SECONDS,
@@ -322,6 +318,15 @@ def admit_durable_turn_lease(
             admission.conversation_history = db.get_messages_as_conversation(
                 agent.session_id, repair_alternation=True, include_row_ids=True
             )
+        if file_lock is not None:
+            origin_binding = db.get_session_model_config_value(session_id, "acp_execution_binding")
+            destination_binding = db.get_session_model_config_value(agent.session_id, "acp_execution_binding")
+            if origin_binding and (not destination_binding or origin_binding.get("cwd") != destination_binding.get("cwd")):
+                raise ValueError("Workspace binding missing or mismatched at redirected session")
+        if file_lock is not None and db.get_session_model_config_value(agent.session_id, "acp_execution_binding"):
+            mode = getattr(agent, "api_mode", None)
+            if mode and mode not in {"chat_completions", "anthropic_messages", "codex_responses", "bedrock_converse", "gemini"}:
+                raise ValueError("Shared session requires a full-history replay runtime; native continuation is unsupported")
         lease.build_threads()
     except BaseException:
         # The façade never saw this lease; release here so an admitted row is not leaked.

@@ -3,6 +3,20 @@ import hashlib
 import os
 from pathlib import Path
 import time
+import weakref
+
+
+# CPython retains callbacks forever. Register once, never a bound turn method.
+_handles = weakref.WeakSet()
+
+
+def _close_forked_handles():
+    for handle in list(_handles):
+        handle._close_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_forked_handles)
 
 
 class SessionFlock:
@@ -18,8 +32,7 @@ class SessionFlock:
             session_id.encode("utf-8")
         ).hexdigest()
         self.fd = None
-        if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._close_in_child)
+        _handles.add(self)
 
     def _close_in_child(self):
         if self.fd is not None:
