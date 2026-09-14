@@ -117,7 +117,7 @@ def _parse_model_config(mc: Any) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
-def _session_info(sid: str, cwd: str, model: Any, history_len: int, title: Any, preview: Any,
+def _session_info(sid: str, cwd: str | None, model: Any, history_len: int, title: Any, preview: Any,
                   updated_at: Any) -> Dict[str, Any]:
     return {"session_id": sid, "cwd": cwd, "model": model, "history_len": history_len,
             "title": _build_session_title(title, preview, cwd), "updated_at": _format_updated_at(updated_at)}
@@ -146,6 +146,8 @@ class SessionState:
     # Per-session allocator for ACP assistant messageIds (lazily created by
     # the server so streamed chunks group into distinct assistant replies).
     message_ids: Any = None
+    source: str = "acp"
+    read_only: bool = False
 
 
 class SessionManager:
@@ -194,18 +196,30 @@ class SessionManager:
         return state
 
     def list_sessions(self, cwd: str | None = None) -> List[Dict[str, Any]]:
-        """Return lightweight info dicts for all sessions (memory + database)."""
+        """Read current-profile metadata across sources; unknown cwd stays None.
+
+        The standard ACP list filters unbound rows; an explicit load supplies an
+        editor binding. Enumeration never constructs agents or creates a database.
+        """
         normalized_cwd = _normalize_cwd_for_compare(cwd) if cwd else None
-        db = self._get_db()
+        db = self._db_instance
+        owned_reader = False
         persisted_rows: dict[str, dict[str, Any]] = {}
         try:
-            for row in (db.list_sessions_rich(source="acp", limit=1000) if db is not None else ()):
+            if db is None and (get_hermes_home() / "state.db").is_file():
+                from hermes_state import SessionDB
+                db = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
+                owned_reader = True
+            for row in (db.list_sessions_rich(limit=1000) if db is not None else ()):
                 persisted_rows[str(row["id"])] = dict(row)
         except Exception:
             logger.debug("Failed to load ACP sessions from DB", exc_info=True)
+        finally:
+            if owned_reader:
+                db.close()
 
         def _matches(session_cwd: str) -> bool:
-            return not normalized_cwd or _normalize_cwd_for_compare(session_cwd) == normalized_cwd
+            return not normalized_cwd or bool(session_cwd and _normalize_cwd_for_compare(session_cwd) == normalized_cwd)
 
         # In-memory sessions first.
         with self._lock:
@@ -224,7 +238,8 @@ class SessionManager:
         # Then persisted sessions not currently in memory.
         for sid, row in persisted_rows.items():
             message_count = int(row.get("message_count") or 0)
-            session_cwd = _parse_model_config(row.get("model_config")).get("cwd", ".")
+            meta = _parse_model_config(row.get("model_config"))
+            session_cwd = meta.get("acp_execution_binding", {}).get("cwd") or meta.get("cwd")
             if sid in seen_ids or message_count <= 0 or not _matches(session_cwd):
                 continue
             results.append(_session_info(
@@ -232,15 +247,56 @@ class SessionManager:
                 row.get("preview"), row.get("last_active") or row.get("started_at"),
             ))
 
+        for info in results:
+            row = persisted_rows.get(info["session_id"], {})
+            info["source"] = row.get("source") or "acp"
+            info["historical_cwd"] = _parse_model_config(row.get("model_config")).get("cwd")
         results.sort(key=lambda item: _updated_at_sort_key(item.get("updated_at")), reverse=True)
         return results
+
+    def bind_workspace(self, session_id: str, cwd: str) -> None:
+        """Explicit consent for future ACP execution, never historical cwd repair."""
+        from agent.session_flock import SessionFlock
+        cwd = _translate_acp_cwd(cwd)
+        if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+            raise ValueError("External session cwd must be an absolute existing directory")
+        cwd = os.path.realpath(cwd)
+        db = self._get_db()
+        if db is None:
+            raise RuntimeError("Session database unavailable")
+        lock = SessionFlock(db.db_path, db._session_turn_lease_key(session_id))
+        if not lock.acquire(wait_seconds=0):
+            raise RuntimeError("Session busy; binding was not changed")
+        try:
+            row = db.get_session(session_id)
+            if row is None:
+                raise ValueError("Unknown session")
+            meta = _parse_model_config(row.get("model_config"))
+            previous = meta.get("acp_execution_binding", {}).get("cwd")
+            if previous and previous != cwd:
+                raise ValueError("Workspace binding mismatch; refusing silent rebind")
+            meta["acp_execution_binding"] = {"cwd": cwd, "bound_at": time.time()}
+            db.update_session_meta(session_id, json.dumps(meta), row.get("model"))
+        finally:
+            lock.release()
 
     def update_cwd(self, session_id: str, cwd: str) -> Optional[SessionState]:
         """Update the working directory for a session and its tool overrides."""
         cwd = _translate_acp_cwd(cwd)
-        state = self.get_session(session_id)  # checks DB too
+        with self._lock:
+            state = self._sessions.get(session_id)
+        if state is None:
+            state = self._restore(session_id, cwd=cwd)
         if state is None:
             return None
+        if state.source != "acp" and (not os.path.isabs(cwd) or not os.path.isdir(cwd)):
+            raise ValueError("External session cwd must be an absolute existing directory")
+        if state.source != "acp":
+            if state.is_running:
+                raise RuntimeError("Session busy; refresh refused")
+            if not state.read_only and os.path.realpath(cwd) != os.path.realpath(state.cwd):
+                raise ValueError("Workspace binding mismatch")
+            state.history = self._get_db().get_messages_as_conversation(session_id, repair_alternation=True, include_row_ids=not state.read_only)
         state.cwd = cwd
         _register_task_cwd(session_id, cwd)
         self._persist(state)
@@ -282,6 +338,10 @@ class SessionManager:
 
     def _persist(self, state: SessionState) -> None:
         """Create/update the session record, then sync the live message set."""
+        if state.read_only or state.source != "acp":
+            # External agents append through the common runner. Never replace
+            # canonical rows or overwrite origin runtime metadata after unlock.
+            return
         db = self._get_db()
         if db is None:
             return
@@ -331,8 +391,12 @@ class SessionManager:
         except Exception:
             logger.warning("Failed to persist ACP session %s", state.session_id, exc_info=True)
 
-    def _restore(self, session_id: str) -> Optional[SessionState]:
-        """Load an ACP session from the database into memory, recreating the AIAgent."""
+    def _restore(self, session_id: str, cwd: str | None = None) -> Optional[SessionState]:
+        """Restore ACP execution or an explicitly bound, read-only external view.
+
+        External views must not become a second writer of the canonical session.
+        Their editor cwd is ephemeral, not a rewrite of historical provenance.
+        """
         db = self._get_db()
         if db is None:
             return None
@@ -341,11 +405,20 @@ class SessionManager:
         except Exception:
             logger.debug("Failed to query DB for ACP session %s", session_id, exc_info=True)
             return None
-        if row is None or row.get("source") != "acp":
+        if row is None:
             return None
+        external = row.get("source") != "acp"
+        if external and cwd is None:
+            return None  # external sessions require explicit editor binding
+        if external and (not os.path.isabs(cwd) or not os.path.isdir(cwd)):
+            raise ValueError("External session cwd must be an absolute existing directory")
 
         meta = _parse_model_config(row.get("model_config"))
-        cwd, model = meta.get("cwd", "."), row.get("model") or None
+        binding = meta.get("acp_execution_binding", {}).get("cwd")
+        writable_external = external and bool(binding)
+        if writable_external and os.path.realpath(cwd) != binding:
+            raise ValueError("Workspace binding mismatch")
+        cwd, model = cwd if cwd is not None else meta.get("cwd", "."), row.get("model") or None
 
         # repair_alternation: this list becomes the resumed agent's LIVE conversation; a durable
         # ``user;user`` violation in state.db would otherwise re-fire the pre-request repair every request.
@@ -355,23 +428,29 @@ class SessionManager:
             logger.warning("Failed to load messages for ACP session %s", session_id, exc_info=True)
             history = []
 
+        from hermes_state import SessionDB
+        runtime = SessionDB.session_gateway_runtime(row)
         try:
             agent = self._make_agent(
-                session_id=session_id, cwd=cwd, model=model, api_mode=meta.get("api_mode") or None,
-                requested_provider=meta.get("provider") or row.get("billing_provider"),
-                base_url=meta.get("base_url") or row.get("billing_base_url"))
+                session_id=session_id, cwd=cwd, model=model, api_mode=runtime.get("api_mode"),
+                requested_provider=runtime.get("provider"),
+                base_url=runtime.get("base_url"),
+                **({"read_only": True} if external and not writable_external else {}))
         except Exception:
             logger.warning("Failed to recreate agent for ACP session %s", session_id, exc_info=True)
             return None
         state = self._install_state(session_id, agent, cwd, model or getattr(agent, "model", "") or "",
                                     history, persist=False)
+        state.source = row.get("source") or "acp"
+        state.read_only = external and not writable_external
         logger.info("Restored ACP session %s from DB (%d messages)", session_id, len(history))
         return state
 
     # ---- internal -----------------------------------------------------------
 
     def _make_agent(self, *, session_id: str, cwd: str, model: str | None = None,
-                    requested_provider: str | None = None, base_url: str | None = None, api_mode: str | None = None):
+                    requested_provider: str | None = None, base_url: str | None = None, api_mode: str | None = None,
+                    read_only: bool = False):
         if self._agent_factory is not None:
             return self._agent_factory()
 
@@ -392,12 +471,19 @@ class SessionManager:
             if not isinstance(cfg, dict) or cfg.get("enabled", True) is not False
         ]
         kwargs = {
-            "platform": "acp", "quiet_mode": True, "session_id": session_id, "session_db": self._get_db(),
+            "platform": "acp", "quiet_mode": True, "session_id": session_id, "session_db": None if read_only else self._get_db(),
             "enabled_toolsets": _expand_acp_enabled_toolsets(["hermes-acp"], mcp_server_names=configured_mcp_servers),
             "model": model or default_model,
         }
         try:
-            runtime = resolve_runtime_provider(requested=requested_provider or config_provider)
+            try:
+                runtime = resolve_runtime_provider(requested=requested_provider or config_provider)
+            except Exception:
+                if not requested_provider or requested_provider == config_provider:
+                    raise
+                runtime = resolve_runtime_provider(requested=config_provider)
+                # A route fallback must not pair fresh credentials with a stale endpoint.
+                base_url, api_mode = None, None
             kwargs.update({
                 "provider": runtime.get("provider"), "api_mode": api_mode or runtime.get("api_mode"),
                 "base_url": base_url or runtime.get("base_url"), "api_key": runtime.get("api_key"),

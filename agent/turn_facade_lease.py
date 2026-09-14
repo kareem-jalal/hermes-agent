@@ -41,6 +41,7 @@ class DurableTurnLease:
         self.interrupt_message: Optional[str] = None
         self.watchdog = None  # TurnLivenessWatchdog when configured
         self.timer_handles: list = []  # periodic_scheduler handles, cancelled in join_threads
+        self.file_lock = None
 
     def _current_session_id(self) -> str:
         return getattr(self.agent, "session_id", None) or self.session_id
@@ -101,6 +102,9 @@ class DurableTurnLease:
             self.db.release_session_turn_lease(self.session_id, self.holder)
         except Exception:
             logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+        finally:
+            if self.file_lock is not None:
+                self.file_lock.release()
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
@@ -269,23 +273,44 @@ def admit_durable_turn_lease(
             f"⏳ Still waiting for the other Hermes process on this session ({int(elapsed)}s)..."
         )
 
-    if not db.acquire_session_turn_lease(
-        session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
-        on_wait=_on_wait, should_abort=lambda: getattr(agent, "_interrupt_requested", False),
-    ):
+    file_lock = None
+    # Keep the existing row lease/fencing for mixed-version safety; the kernel
+    # lock additionally prevents TTL expiry admitting two live local writers.
+    from hermes_state import SessionDB
+    import sys
+    if isinstance(db, SessionDB) and sys.platform.startswith("linux"):
+        from agent.session_flock import SessionFlock
+        file_lock = SessionFlock(db.db_path, db._session_turn_lease_key(session_id))
+        if not file_lock.acquire(wait_seconds=LEASE_WAIT_SECONDS,
+                should_abort=lambda: getattr(agent, "_interrupt_requested", False), on_wait=_on_wait):
+            admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history)
+            return admission
+    try:
+        acquired = db.acquire_session_turn_lease(
+            session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
+            on_wait=_on_wait, should_abort=lambda: getattr(agent, "_interrupt_requested", False),
+        )
+    except BaseException:
+        if file_lock is not None:
+            file_lock.release()
+        raise
+    if not acquired:
+        if file_lock is not None:
+            file_lock.release()
         admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history)
         return admission
 
     # Assign only after admission so the finally cannot release a holder that never owned the
     # row; persist paths read the agent attr so a late flush is fenced in the same transaction.
     lease = DurableTurnLease(agent, db, session_id, holder)
+    lease.file_lock = file_lock
     agent._active_session_turn_lease_holder = holder
     agent._active_session_turn_lease_ttl_seconds = LEASE_TTL_SECONDS
     try:
-        if waited:
+        if waited or file_lock is not None:
             agent._emit_status("Session is free; loading the latest transcript...")
-            # The holder may have compressed/rotated the session while we waited: reload only
-            # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
+            # Immediate acquisition also follows an idle interval during which
+            # another surface may have appended. Refresh after exclusion, always.
             latest_session_id = db.resolve_resume_session_id(session_id)
             if latest_session_id:
                 agent.session_id = latest_session_id

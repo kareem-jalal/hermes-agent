@@ -581,6 +581,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         }
 
     async def _attach_session_mcp(self, state: SessionState, mcp_servers: list | None, log: str, *log_args) -> None:
+        if state.read_only:
+            return
         await self._register_session_mcp_servers(state, mcp_servers)
         self._schedule_mcp_late_refresh(state)
         logger.info(log, *log_args)
@@ -646,7 +648,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
     ) -> ListSessionsResponse:
         """``cursor`` is a ``session_id`` returned as ``next_cursor``; results resume after it
         (unknown cursor -> empty page, never the full list). Pages cap at the fixed size."""
-        infos = self.session_manager.list_sessions(cwd=cwd)
+        # Zed Import sends no cwd. Never invent one for unknown historical roots.
+        infos = [s for s in self.session_manager.list_sessions(cwd=cwd)
+                 if isinstance(s.get("cwd"), str) and os.path.isabs(s["cwd"])]
 
         if cursor:
             for idx, s in enumerate(infos):
@@ -785,6 +789,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             logger.error("prompt: session %s not found", session_id)
             return PromptResponse(stop_reason="refusal")
 
+        if state.read_only:
+            return PromptResponse(stop_reason="refusal")
+
         user_text = _extract_text(prompt).strip()
         user_content = _content_blocks_to_openai_user_content(prompt)
         text_only_prompt = all(isinstance(block, TextContentBlock) for block in prompt)
@@ -795,6 +802,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
         # Slash commands are text-only; a prompt with media goes to the agent even if it starts with "/".
         if text_only_prompt and isinstance(user_content, str) and user_text.startswith("/"):
+            if state.source != "acp":
+                # History-changing commands run outside the common turn bracket.
+                return PromptResponse(stop_reason="refusal")
             # Off the loop: /model validates through switch_model (network I/O) and /compress
             # calls the LLM; handlers are sync and hold no loop-bound state.
             response_text = await asyncio.to_thread(self._handle_slash_command, user_text, state)
@@ -952,7 +962,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
     async def set_session_model(self, model_id: str, session_id: str, **kwargs: Any) -> SetSessionModelResponse | None:
         """Switch the model for a session (called by ACP protocol)."""
         state = self.session_manager.get_session(session_id)
-        if state:
+        if state and not getattr(state, "read_only", False):
             # switch_model() does synchronous network I/O (models.dev, custom-endpoint probes,
             # ~10 s cold) — off the loop, like the gateway, so other ACP sessions keep flowing.
             _old, requested_provider, resolved_model = await asyncio.to_thread(
