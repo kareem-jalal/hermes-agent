@@ -790,6 +790,13 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             return PromptResponse(stop_reason="refusal")
 
         if state.read_only:
+            await self._send(session_id, acp.update_agent_message_text(
+                "This imported session is read-only. Recorded cwd is history, not consent "
+                "for future execution. Ask the operator to authorize this session and an "
+                "absolute existing directory on this host, then call "
+                "SessionManager.bind_workspace(session_id, cwd) under the correct profile "
+                "and reconnect/reload with the matching cwd. No history was changed."
+            ), fail_msg="Could not send read-only workspace guidance for %s")
             return PromptResponse(stop_reason="refusal")
         if state.source != "acp":
             from acp_adapter.session import _require_local_writable_backend

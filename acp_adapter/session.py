@@ -125,6 +125,22 @@ def _parse_model_config(mc: Any) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+def _existing_recorded_cwd(value: Any) -> str | None:
+    """Only host-valid absolute directories; never remap workstation history."""
+    if isinstance(value, str) and os.path.isabs(value) and os.path.isdir(value):
+        return value
+    return None
+
+
+def _discovery_cwd(row: dict, meta: dict) -> str | None:
+    # Explicit consent is authoritative, including when its directory disappears.
+    # Falling back in that case would advertise a different execution workspace.
+    if "acp_execution_binding" in meta:
+        binding = meta["acp_execution_binding"]
+        return _existing_recorded_cwd(binding.get("cwd")) if isinstance(binding, dict) else None
+    return _existing_recorded_cwd(meta.get("cwd")) or _existing_recorded_cwd(row.get("cwd"))
+
+
 def _session_info(sid: str, cwd: str | None, model: Any, history_len: int, title: Any, preview: Any,
                   updated_at: Any) -> Dict[str, Any]:
     return {"session_id": sid, "cwd": cwd, "model": model, "history_len": history_len,
@@ -206,8 +222,10 @@ class SessionManager:
     def list_sessions(self, cwd: str | None = None) -> List[Dict[str, Any]]:
         """Read current-profile metadata across sources; unknown cwd stays None.
 
-        The standard ACP list filters unbound rows; an explicit load supplies an
-        editor binding. Enumeration never constructs agents or creates a database.
+        The standard ACP list requires a usable host directory. Historical cwd
+        enables discovery, not write consent; external loads remain read-only
+        without an explicit future execution binding. Enumeration never constructs
+        agents or creates a database.
         """
         normalized_cwd = _normalize_cwd_for_compare(cwd) if cwd else None
         db = self._db_instance
@@ -247,7 +265,7 @@ class SessionManager:
         for sid, row in persisted_rows.items():
             message_count = int(row.get("message_count") or 0)
             meta = _parse_model_config(row.get("model_config"))
-            session_cwd = meta.get("acp_execution_binding", {}).get("cwd") or meta.get("cwd")
+            session_cwd = _discovery_cwd(row, meta)
             if sid in seen_ids or message_count <= 0 or not _matches(session_cwd):
                 continue
             results.append(_session_info(
@@ -258,7 +276,7 @@ class SessionManager:
         for info in results:
             row = persisted_rows.get(info["session_id"], {})
             info["source"] = row.get("source") or "acp"
-            info["historical_cwd"] = _parse_model_config(row.get("model_config")).get("cwd")
+            info["historical_cwd"] = _parse_model_config(row.get("model_config")).get("cwd") or row.get("cwd")
         results.sort(key=lambda item: _updated_at_sort_key(item.get("updated_at")), reverse=True)
         return results
 
