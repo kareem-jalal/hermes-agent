@@ -8,6 +8,7 @@ import * as api from '@/api/client'
 import { StableNavigateProvider } from '@/app/stable-navigate'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
+import { registry } from '@/contrib/registry'
 import type { SessionInfo } from '@/hermes'
 import { $fleetRoster } from '@/store/fleet-roster'
 import { $activeGatewayProfile } from '@/store/profile'
@@ -152,6 +153,72 @@ describe('PortalSidebar session click', () => {
     $selectedStoredSessionId.set(null)
     $connection.set(null)
     $gatewayState.set('idle')
+  })
+
+  it('hosts a global plugin list once, preserving its fold across search and unload', () => {
+    const { container } = mount()
+    const add = () => registry.register({
+      area: 'sidebar.section', id: 'test-list', source: 'plugin:test',
+      data: { label: 'Across gateways', position: 'top' }, render: () => <span>plugin row</span>
+    })
+    let dispose!: () => void
+    act(() => { dispose = add() })
+    const header = () => screen.getByRole('button', { name: 'Across gateways' })
+    expect(container.querySelector('.portal-sidebar-sections')?.firstElementChild?.contains(header())).toBe(true)
+    expect(screen.getAllByText('plugin row')).toHaveLength(1)
+    fireEvent.click(header())
+    expect(screen.queryByText('plugin row')).toBeNull()
+    act(() => { dispose() })
+    expect(screen.queryByText('Across gateways')).toBeNull()
+    act(() => { dispose = add() })
+    expect(header().getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(header())
+    act(() => { window.dispatchEvent(new Event('hermes:focus-session-search')) })
+    const input = container.querySelector<HTMLInputElement>('input[type="search"], input[aria-label]')!
+    fireEvent.change(input, { target: { value: 'Chat' } })
+    expect(screen.queryByText('Across gateways')).toBeNull()
+    fireEvent.change(input, { target: { value: '' } })
+    expect(screen.getByText('plugin row')).toBeTruthy()
+    act(() => { dispose() })
+  })
+
+  it('reveals a folded plugin from native search without changing the open chat', () => {
+    const dispose = registry.register({
+      area: 'sidebar.section', id: 'test:folded', data: { label: 'Folded', defaultCollapsed: true },
+      render: () => <span>revealed list</span>
+    })
+    const { container } = mount()
+    expect(screen.queryByText('revealed list')).toBeNull()
+    act(() => { window.dispatchEvent(new Event('hermes:focus-session-search')) })
+    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="search"], input[aria-label]')!, {
+      target: { value: 'Chat' }
+    })
+    act(() => { window.dispatchEvent(new CustomEvent('hermes:reveal-sidebar-section', { detail: 'test:folded' })) })
+    expect(screen.getByText('revealed list')).toBeTruthy()
+    expect($selectedStoredSessionId.get()).toBeNull()
+    act(() => { dispose() })
+  })
+
+  it('isolates a broken bottom section from the other lists and the native drawer', () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const broken = registry.register({
+      area: 'sidebar.section', id: 'test:broken', data: { label: 'Broken' },
+      render: () => { throw new Error('section test') }
+    })
+    const healthy = registry.register({
+      area: 'sidebar.section', id: 'test:healthy', data: { label: 'Healthy' },
+      render: () => <span>healthy row</span>
+    })
+    try {
+      const { container } = mount()
+      expect(screen.getByText('test:broken')).toBeTruthy()
+      expect(screen.getByText('healthy row')).toBeTruthy()
+      expect(rowOf(container, SESSIONS[0].id)).toBeTruthy()
+      expect(container.querySelector('.portal-sidebar-sections')?.lastElementChild?.textContent).toContain('Healthy')
+    } finally {
+      log.mockRestore()
+      act(() => { broken(); healthy() })
+    }
   })
 
   it('paints Mark as unread before the remote write and rolls back a rejected write', async () => {

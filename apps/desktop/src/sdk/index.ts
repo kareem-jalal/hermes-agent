@@ -24,7 +24,7 @@ import { mutateSessionFenced } from '@/api/sessions'
 import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { openSession, type OpenSessionIntent } from '@/app/open-session'
 import { $activeOverviewKey, $overviewPaneVisible, toggleOverviewPane } from '@/app/redesign/developer-tool-panel'
-import { syncWorkspaceRoute } from '@/app/routes'
+import { REVEAL_SIDEBAR_SECTION, syncWorkspaceRoute } from '@/app/routes'
 import type { ClientSessionState } from '@/app/types'
 import {
   $newSessionTabAction,
@@ -57,6 +57,7 @@ import {
   retainGatewayForRelay,
   retireLocalProfileGateways
 } from '@/store/gateway'
+import { setSidebarOpen } from '@/store/layout'
 import { notify, notifyError } from '@/store/notifications'
 import {
   $activeGatewayProfile,
@@ -1223,6 +1224,13 @@ export const host = {
     adoptContributedPanes()
   },
 
+  /** Open the Chats drawer at a registered <pluginId>:<sectionId> without navigating. */
+  revealSidebarSection: (id: string): void => {
+    setSidebarOpen(true)
+    revealTreePane('sessions')
+    window.setTimeout(() => window.dispatchEvent(new CustomEvent(REVEAL_SIDEBAR_SECTION, { detail: id })), 0)
+  },
+
   /** Reveal a contributed pane and its zone from an explicit user action. */
   revealPane: (paneId: string): void => {
     const id = (paneId ?? '').trim()
@@ -1542,7 +1550,9 @@ export {
   ROUTES_AREA,
   SIDEBAR_NAV_AREA,
   SIDEBAR_PROFILE_GROUP_HEADER_AREA,
+  SIDEBAR_SECTION_AREA,
   type SidebarNavContribution,
+  type SidebarSectionContribution,
   WORKSPACE_PAGE_HEADER_AREA
 } from '@/app/routes'
 /** Appearance settings' plugin seam: register a render contribution at

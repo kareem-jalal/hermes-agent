@@ -147,6 +147,18 @@ function isContributedPath(pathname: string): boolean {
 
 export const SIDEBAR_NAV_AREA = 'sidebar.nav'
 
+/** A global list in the redesigned Chats drawer, independent of any one agent.
+ * The host owns the disclosure and hides sections during native search. */
+export const SIDEBAR_SECTION_AREA = 'sidebar.section'
+export const REVEAL_SIDEBAR_SECTION = 'hermes:reveal-sidebar-section'
+
+export interface SidebarSectionContribution {
+  label: string
+  position?: 'top' | 'bottom'
+  defaultCollapsed?: boolean
+  tier?: InterfaceTier
+}
+
 /** Payload of a `sidebar.nav` data contribution. */
 export interface SidebarNavContribution {
   /** Codicon name, e.g. `'project'`. */

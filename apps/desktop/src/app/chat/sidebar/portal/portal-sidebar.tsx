@@ -12,6 +12,7 @@ import {
   useState
 } from 'react'
 
+import { REVEAL_SIDEBAR_SECTION } from '@/app/routes'
 import { $sessionTileDragging } from '@/components/pane-shell/tree/store'
 import { Sidebar, SidebarContent } from '@/components/ui/sidebar'
 import type { SessionInfo } from '@/hermes'
@@ -88,6 +89,7 @@ import {
   useGroupChatMatches
 } from './portal-group-chats'
 import { PortalPinnedEmpty } from './portal-pinned-empty'
+import { PortalPluginSections } from './portal-plugin-sections'
 import { PortalSectionHeader } from './portal-section-header'
 import { filterPortalSessions, sortPortalSessions } from './portal-session-filter'
 import { PortalSidebarHead, PortalSidebarSearchField, usePortalSidebarSearch } from './portal-sidebar-head'
@@ -507,6 +509,20 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
   useSidebarMessagingViewMetric()
 
   const searchBox = usePortalSidebarSearch(setQuery)
+  const [revealSection, setRevealSection] = useState<{ id: string } | null>(null)
+  useEffect(() => {
+    const reveal = (event: Event) => {
+      searchBox.close()
+      setRevealSection({ id: (event as CustomEvent<string>).detail })
+    }
+    window.addEventListener(REVEAL_SIDEBAR_SECTION, reveal)
+    return () => window.removeEventListener(REVEAL_SIDEBAR_SECTION, reveal)
+  }, [searchBox])
+  useEffect(() => {
+    if (revealSection) {
+      setRevealSection(null)
+    }
+  }, [revealSection])
   const [sectionsEl, setSectionsEl] = useState<HTMLDivElement | null>(null)
   const [layoutMetrics, setLayoutMetrics] = useState({ agentsViewportHeight: 0, screenChromePx: 0, sectionsHeight: 0 })
   const chatOrder = useStore($portalAgentChatOrder)
@@ -669,10 +685,15 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
         screenPx += Math.round(screen.getBoundingClientRect().height)
       }
 
+      // A real Agents viewport already excludes plugin sections. Only the fallback
+      // budget based on the full column needs to subtract their occupied space.
+      const plugins = sectionsEl.querySelectorAll<HTMLElement>(':scope > [data-slot="plugin-section"]')
+      const gap = plugins.length ? Number.parseFloat(getComputedStyle(sectionsEl).rowGap) || 0 : 0
+      const reserved = Array.from(plugins).reduce((sum, el) => sum + el.offsetHeight + gap, 0)
       const next = {
         agentsViewportHeight: agentsScroll ? Math.round(agentsScroll.clientHeight) : 0,
         screenChromePx: screenPx,
-        sectionsHeight: Math.round(sectionsEl.clientHeight)
+        sectionsHeight: Math.max(0, Math.round(sectionsEl.clientHeight - reserved))
       }
       setLayoutMetrics(prev =>
         Math.abs(prev.sectionsHeight - next.sectionsHeight) >= 8 ||
@@ -692,7 +713,12 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
       observer.observe(agentsScroll)
     }
 
-    return () => observer.disconnect()
+    const mutations = new MutationObserver(update)
+    mutations.observe(sectionsEl, { childList: true })
+    return () => {
+      mutations.disconnect()
+      observer.disconnect()
+    }
   }, [agents.agents.length, botModeLoaded, pinned.length, sectionsEl])
   const searching = Boolean(query.trim())
   // Nothing in flight: a settled list may show its empty notes.
@@ -737,6 +763,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
           onKeyDown={moveRowFocus}
           ref={setSectionsEl}
         >
+          {!searching && <PortalPluginSections position="top" reveal={revealSection} />}
           {pinned.length > 0 ? (
             <SimplifiedPinnedSessions
               {...shared}
@@ -931,6 +958,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
             }}
             revealSession={revealSession}
           />
+          {!searching && <PortalPluginSections position="bottom" reveal={revealSection} />}
         </div>
       </>
     )

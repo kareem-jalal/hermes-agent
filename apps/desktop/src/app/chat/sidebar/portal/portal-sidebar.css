@@ -526,6 +526,21 @@
   min-height: 0;
 }
 
+/* Share the remaining height with Agents. Keep headers reachable even on a short window. */
+.portal-sidebar-sections:has(> [data-slot='plugin-section']) {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.portal-sidebar [data-slot='plugin-section'] {
+  flex: none;
+}
+
+.portal-sidebar [data-slot='plugin-section'][data-open='true'] {
+  flex: 2 1 0%;
+  min-height: 13rem;
+}
+
 .portal-sidebar [data-slot='agent-section'] {
   flex: 1 1 0%;
   min-height: 6rem;
